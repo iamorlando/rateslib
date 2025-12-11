@@ -414,7 +414,8 @@ class VasicekModel(AffineShortRateModel):
         a = params.a
         sigma = params.sigma
         # same functional form as HW1F; Vasicek is time-homogeneous case
-        return 0.5 * (sigma / a) ** 2 * (1.0 - dual_exp(-a * times_curve)) ** 2
+        exp_term = np.array([dual_exp(-a * t) for t in times_curve], dtype=object)
+        return 0.5 * (sigma / a) ** 2 * (1.0 - exp_term) ** 2
 
 
 # ---------- Hull–White 1F ----------
@@ -425,7 +426,8 @@ class HullWhite1FModel(AffineShortRateModel):
         a = params.a
         sigma = params.sigma
         # same as your previous φ-formula’s extra term
-        return 0.5 * (sigma / a) ** 2 * (1.0 - dual_exp(-a * times_curve)) ** 2
+        exp_term = np.array([dual_exp(-a * t) for t in times_curve], dtype=object)
+        return 0.5 * (sigma / a) ** 2 * (1.0 - exp_term) ** 2
 
 
 # ---------- Black–Karasinski ----------
@@ -466,7 +468,8 @@ class BlackKarasinskiModel(ExponentialShortRateModel):
         )
 
         # OU variance of x_t at each time
-        v = sigma**2 * (1.0 - dual_exp(-2.0 * a * times_curve)) / (2.0 * a)
+        exp_term = np.array([dual_exp(-2.0 * a * t) for t in times_curve], dtype=object)
+        v = sigma**2 * (1.0 - exp_term) / (2.0 * a)
 
         # clamp forwards to avoid log of non-positive
         f_clamped = np.array([val if val > 1e-12 else 1e-12 for val in f0], dtype=object)

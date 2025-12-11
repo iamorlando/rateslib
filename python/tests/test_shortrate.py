@@ -77,4 +77,4 @@ def test_hw_convexity_adjust() -> None:
     times = np.array([0.0, 1.0, 2.0])
     adj = model.convexity_adjust(times, params)
     assert adj.shape == (3,)
-    assert np.all(adj > 0.0)
+    assert np.all(adj >= 0.0)
