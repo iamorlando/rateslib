@@ -1,23 +1,30 @@
-import pandas as pd
-from pandas import DataFrame
-from rateslib import add_tenor, dt, Curve, Solver, IRS, dcf, get_calendar
-from dataclasses import dataclass
-import numpy as np
-from math import erf, sqrt, log, exp, pi
+from __future__ import annotations
 
+from dataclasses import dataclass
+from math import erf, pi, sqrt
+from typing import Iterable, Sequence, Union
+
+import numpy as np
+
+from rateslib.curves import Curve
+from rateslib.dual import Dual, Dual2, Variable
+from rateslib.dual.utils import dual_exp, dual_log, dual_norm_cdf, dual_norm_pdf
+from rateslib.scheduling import dcf
+
+DualTypes = Union[float, Dual, Dual2, Variable]
 
 # ---------- small helpers ----------
 
 
-def _norm_cdf(x: float) -> float:
-    return 0.5 * (1.0 + erf(x / sqrt(2.0)))
+def _norm_cdf(x: DualTypes) -> DualTypes:
+    return dual_norm_cdf(x)
 
 
-def _norm_pdf(x: float) -> float:
-    return (1.0 / sqrt(2.0 * pi)) * exp(-0.5 * x * x)
+def _norm_pdf(x: DualTypes) -> DualTypes:
+    return dual_norm_pdf(x)
 
 
-def bachelier_call(F: float, K: float, sigma: float, tau: float) -> float:
+def bachelier_call(F: DualTypes, K: DualTypes, sigma: DualTypes, tau: float) -> DualTypes:
     """
     Normal/Bachelier call on a forward.
 
@@ -32,7 +39,7 @@ def bachelier_call(F: float, K: float, sigma: float, tau: float) -> float:
     return (F - K) * _norm_cdf(d) + vol_sqrt_t * _norm_pdf(d)
 
 
-def black_call(F: float, K: float, sigma: float, tau: float) -> float:
+def black_call(F: DualTypes, K: DualTypes, sigma: DualTypes, tau: float) -> DualTypes:
     """
     Lognormal (Black) call on a forward.
     """
@@ -43,7 +50,7 @@ def black_call(F: float, K: float, sigma: float, tau: float) -> float:
         return max(F - K, 0.0)
 
     vol_sqrt_t = sigma * sqrt(tau)
-    d1 = (log(F / K) + 0.5 * vol_sqrt_t * vol_sqrt_t) / vol_sqrt_t
+    d1 = (dual_log(F / K) + 0.5 * vol_sqrt_t * vol_sqrt_t) / vol_sqrt_t
     d2 = d1 - vol_sqrt_t
     return F * _norm_cdf(d1) - K * _norm_cdf(d2)
 
@@ -53,20 +60,20 @@ def black_call(F: float, K: float, sigma: float, tau: float) -> float:
 
 @dataclass
 class BlackKarasinskiParams:
-    a: float  # mean reversion
-    sigma: float  # vol of log rate (or OU state)
+    a: DualTypes  # mean reversion
+    sigma: DualTypes  # vol of log rate (or OU state)
 
 
 @dataclass
 class HullWhite1FParams:
-    a: float  # mean reversion
-    sigma: float  # short-rate volatility
+    a: DualTypes  # mean reversion
+    sigma: DualTypes  # short-rate volatility
 
 
 @dataclass
 class VasicekParams:
-    a: float  # mean reversion
-    sigma: float  # short-rate volatility
+    a: DualTypes  # mean reversion
+    sigma: DualTypes  # short-rate volatility
 
 
 @dataclass
@@ -84,8 +91,8 @@ class CapletTerms:
     start: object
     end: object
     accrual: float
-    strike: float
-    notional: float = 1.0
+    strike: DualTypes
+    notional: DualTypes = 1.0
 
 
 # ---------- base OU model ----------
@@ -123,18 +130,18 @@ class OneFactorOUModel:
         # τ_i from valuation_date to each curve node
         times_curve = self.dates_to_times(curve_dates, valuation_date)
 
-        # P(0, T_i) from the base curve
-        P0 = np.array([base_curve[d].real for d in curve_dates])
-        logP = np.log(P0)
+        # P(0, T_i) from the base curve, preserve AD
+        P0 = [base_curve[d] for d in curve_dates]
+        logP = [dual_log(p) for p in P0]
 
-        # f(0, t) via finite differences
-        f0 = np.empty_like(times_curve)
+        f0: list[DualTypes] = []
         dt_ = np.diff(times_curve)
+        for i in range(len(dt_)):
+            f0.append(-(logP[i + 1] - logP[i]) / dt_[i])
+        # flat extrapolation
+        f0.append(f0[-1])
 
-        f0[:-1] = -(logP[1:] - logP[:-1]) / dt_
-        f0[-1] = f0[-2]  # flat extrapolation
-
-        return times_curve, f0
+        return times_curve, np.array(f0, dtype=object)
 
     def build_phi_curve(
         self,
@@ -195,7 +202,7 @@ class OneFactorOUModel:
         sigma = getattr(params, "sigma")
         if a <= 0.0:
             raise ValueError("Mean reversion 'a' must be > 0.")
-        return sigma**2 * (1.0 - np.exp(-2.0 * a * T)) / (2.0 * a)
+        return sigma**2 * (1.0 - dual_exp(-2.0 * a * T)) / (2.0 * a)
 
     def price_caplet(
         self,
@@ -247,7 +254,7 @@ class OneFactorOUModel:
             params=params,
         )
 
-        phi_grid = np.interp(times_grid, times_curve, phi_curve)
+        phi_grid = self._interp_dual(times_grid, times_curve, phi_curve)
         phi0 = phi_grid[0]
 
         # ---- normals ----
@@ -257,13 +264,13 @@ class OneFactorOUModel:
             raise ValueError(f"normals must have shape (n_paths, {N_grid}), got {Z.shape}")
 
         # storage for x_t, r_t, DF(0→t) on grid_dates
-        x_paths = np.zeros((n_paths, N_grid), float)
-        r_paths = np.zeros((n_paths, N_grid), float)
-        df0_paths = np.ones((n_paths, N_grid), float)
+        x_paths = np.zeros((n_paths, N_grid), dtype=object)
+        r_paths = np.zeros((n_paths, N_grid), dtype=object)
+        df0_paths = np.ones((n_paths, N_grid), dtype=object)
 
         # ---- first step: 0 → grid_dates[0] ----
         dt0 = dt_grid[0]
-        exp_a0 = np.exp(-a * dt0)
+        exp_a0 = dual_exp(-a * dt0)
         var_x0 = sigma**2 * (1.0 - exp_a0**2) / (2.0 * a)
         std_x0 = np.sqrt(var_x0)
 
@@ -271,12 +278,12 @@ class OneFactorOUModel:
         r_paths[:, 0] = self.short_rate_from_state(x_paths[:, 0], phi_grid[0])
 
         # DF(0 → t_0) – same φ0 anchor as before
-        df0_paths[:, 0] = np.exp(-phi0 * dt0)
+        df0_paths[:, 0] = dual_exp(-phi0 * dt0)
 
         # ---- remaining steps on grid_dates ----
         for k in range(1, N_grid):
             dt_k = dt_grid[k]
-            exp_ak = np.exp(-a * dt_k)
+            exp_ak = dual_exp(-a * dt_k)
 
             var_x = sigma**2 * (1.0 - exp_ak**2) / (2.0 * a)
             std_x = np.sqrt(var_x)
@@ -291,9 +298,33 @@ class OneFactorOUModel:
             r_paths[:, k] = r_k
 
             # left-point Euler on short rate for DF(0→t_k)
-            df0_paths[:, k] = df0_paths[:, k - 1] * np.exp(-r_paths[:, k - 1] * dt_k)
+            df0_paths[:, k] = df0_paths[:, k - 1] * dual_exp(-r_paths[:, k - 1] * dt_k)
 
         return df0_paths
+
+    @staticmethod
+    def _interp_dual(
+        x: Sequence[float], xp: Sequence[float], fp: Sequence[DualTypes]
+    ) -> np.ndarray:
+        """
+        Simple linear interpolation that preserves Dual/Dual2/Variable types.
+        """
+        x = np.asarray(x, float)
+        xp = np.asarray(xp, float)
+        fp = np.asarray(fp, dtype=object)
+        out = np.empty_like(x, dtype=object)
+        for idx, val in enumerate(x):
+            if val <= xp[0]:
+                out[idx] = fp[0]
+            elif val >= xp[-1]:
+                out[idx] = fp[-1]
+            else:
+                j = np.searchsorted(xp, val) - 1
+                x0, x1 = xp[j], xp[j + 1]
+                y0, y1 = fp[j], fp[j + 1]
+                w = (val - x0) / (x1 - x0)
+                out[idx] = y0 + (y1 - y0) * w
+        return out
 
 
 # ---------- affine short-rate branch: r_t = x_t + φ(t) ----------
@@ -370,7 +401,7 @@ class ExponentialShortRateModel(OneFactorOUModel):
     """
 
     def short_rate_from_state(self, x_k: np.ndarray, phi_k: float) -> np.ndarray:
-        return np.exp(x_k + phi_k)
+        return dual_exp(x_k + phi_k)
 
     # build_phi_curve left abstract (BK implements it)
 
@@ -383,7 +414,7 @@ class VasicekModel(AffineShortRateModel):
         a = params.a
         sigma = params.sigma
         # same functional form as HW1F; Vasicek is time-homogeneous case
-        return 0.5 * (sigma / a) ** 2 * (1.0 - np.exp(-a * times_curve)) ** 2
+        return 0.5 * (sigma / a) ** 2 * (1.0 - dual_exp(-a * times_curve)) ** 2
 
 
 # ---------- Hull–White 1F ----------
@@ -394,7 +425,7 @@ class HullWhite1FModel(AffineShortRateModel):
         a = params.a
         sigma = params.sigma
         # same as your previous φ-formula’s extra term
-        return 0.5 * (sigma / a) ** 2 * (1.0 - np.exp(-a * times_curve)) ** 2
+        return 0.5 * (sigma / a) ** 2 * (1.0 - dual_exp(-a * times_curve)) ** 2
 
 
 # ---------- Black–Karasinski ----------
@@ -435,12 +466,14 @@ class BlackKarasinskiModel(ExponentialShortRateModel):
         )
 
         # OU variance of x_t at each time
-        v = sigma**2 * (1.0 - np.exp(-2.0 * a * times_curve)) / (2.0 * a)
+        v = sigma**2 * (1.0 - dual_exp(-2.0 * a * times_curve)) / (2.0 * a)
 
         # clamp forwards to avoid log of non-positive
-        f_clamped = np.maximum(f0, 1e-10)
+        f_clamped = np.array([val if val > 1e-12 else 1e-12 for val in f0], dtype=object)
 
-        phi_curve = np.log(f_clamped) - 0.5 * v
+        phi_curve = np.array(
+            [dual_log(val) - 0.5 * v_i for val, v_i in zip(f_clamped, v)], dtype=object
+        )
         return times_curve, phi_curve
 
     def price_caplet(

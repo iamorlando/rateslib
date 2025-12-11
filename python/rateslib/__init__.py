@@ -60,6 +60,15 @@ from rateslib.curves import (
 )
 from rateslib.dual import ADOrder, Dual, Dual2, Variable, dual_exp, dual_log, dual_solve, gradient
 from rateslib.generators import Generator, PseudoGenerator, SobolGenerator
+from rateslib.models import (
+    BlackKarasinskiModel,
+    BlackKarasinskiParams,
+    HullWhite1FModel,
+    HullWhite1FParams,
+    OneFactorOUModel,
+    VasicekModel,
+    VasicekParams,
+)
 from rateslib.fx import FXForwards, FXRates
 from rateslib.fx_volatility import FXDeltaVolSmile, FXDeltaVolSurface, FXSabrSmile, FXSabrSurface
 from rateslib.instruments import (
@@ -270,6 +279,14 @@ __all__ = [
     "FXStraddle",
     "FXStrangle",
     "FXBrokerFly",
+    # models
+    "BlackKarasinskiModel",
+    "BlackKarasinskiParams",
+    "HullWhite1FModel",
+    "HullWhite1FParams",
+    "OneFactorOUModel",
+    "VasicekModel",
+    "VasicekParams",
 ]
 
 __version__ = "2.1.1"
