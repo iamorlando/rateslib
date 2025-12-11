@@ -1,7 +1,7 @@
 use crate::generators::pseudo::PseudoGenerator;
 use crate::generators::sobol::SobolGenerator;
 use crate::generators::{Generator as GeneratorTrait, GeneratorKind};
-use numpy::PyArray2;
+use numpy::{PyArray2, PyArray3, PyReadonlyArray2};
 use pyo3::prelude::*;
 
 #[pyclass(subclass, module = "rateslib.rs")]
@@ -13,42 +13,70 @@ pub(crate) struct Generator {
 #[pymethods]
 impl Generator {
     /// Number of dimensions generated per iteration.
-    #[getter]
-    pub fn dimensions(&self) -> usize {
-        self.inner.dimensions()
-    }
-
-    /// Number of iterations to generate.
-    #[getter]
-    pub fn iterations(&self) -> usize {
-        self.inner.iterations()
-    }
-
     /// The underlying generator family.
     #[getter]
     pub fn kind(&self) -> String {
         self.inner.name().to_string()
     }
 
-    /// Generate the full sequence as a NumPy array shaped `(iterations, dimensions)`.
-    pub fn generate<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let array = self.inner.generate()?;
+    /// Generate the normalized sequence as a NumPy array shaped `(iterations, dimensions)`.
+    pub fn generate_normal<'py>(
+        &self,
+        py: Python<'py>,
+        iterations: usize,
+        dimensions: usize,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let array = self.inner.generate_normal(iterations, dimensions)?;
         Ok(PyArray2::from_owned_array(py, array))
     }
 
     /// Generate the raw (uniform) sequence as a NumPy array shaped `(iterations, dimensions)`.
     #[pyo3(name = "generate_raw")]
-    pub fn generate_raw_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let array = self.inner.generate_raw()?;
+    pub fn generate_raw_py<'py>(
+        &self,
+        py: Python<'py>,
+        iterations: usize,
+        dimensions: usize,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let array = self.inner.generate_raw(iterations, dimensions)?;
         Ok(PyArray2::from_owned_array(py, array))
+    }
+
+    /// Generate correlated normal variables shaped `(iterations, base_dimensionality, factors)`.
+    pub fn generate<'py>(
+        &self,
+        py: Python<'py>,
+        iterations: usize,
+        base_dimensionality: usize,
+        corr: PyReadonlyArray2<'py, f64>,
+    ) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let corr_array = corr.as_array().to_owned();
+        let array = self
+            .inner
+            .generate(iterations, base_dimensionality, &corr_array)?;
+        Ok(PyArray3::from_owned_array(py, array))
+    }
+
+    /// Convenience: generate correlated normals and return shaped `(iterations, base_dimensionality, factors)`.
+    #[pyo3(name = "generate_corr")]
+    pub fn generate_corr<'py>(
+        &self,
+        py: Python<'py>,
+        iterations: usize,
+        base_dimensionality: usize,
+        corr: PyReadonlyArray2<'py, f64>,
+    ) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let corr_array = corr.as_array().to_owned();
+        let array = self
+            .inner
+            .generate(iterations, base_dimensionality, &corr_array)?;
+        Ok(PyArray3::from_owned_array(py, array))
     }
 
     fn __repr__(&self) -> PyResult<String> {
         Ok(format!(
-            "<Generator kind={}, dimensions={}, iterations={}>",
+            "<Generator kind={}>",
             self.inner.name(),
-            self.inner.dimensions(),
-            self.inner.iterations(),
         ))
     }
 }
@@ -59,9 +87,8 @@ pub(crate) struct SobolGeneratorPy;
 #[pymethods]
 impl SobolGeneratorPy {
     #[new]
-    #[pyo3(signature = (dimensions, iterations))]
-    fn new(dimensions: usize, iterations: usize) -> PyResult<(Self, Generator)> {
-        let inner = GeneratorKind::Sobol(SobolGenerator::new(dimensions, iterations)?);
+    fn new() -> PyResult<(Self, Generator)> {
+        let inner = GeneratorKind::Sobol(SobolGenerator);
         Ok((SobolGeneratorPy, Generator { inner }))
     }
 }
@@ -72,15 +99,11 @@ pub(crate) struct PseudoGeneratorPy;
 #[pymethods]
 impl PseudoGeneratorPy {
     #[new]
-    #[pyo3(signature = (dimensions, iterations, seed=None))]
-    fn new(
-        dimensions: usize,
-        iterations: usize,
-        seed: Option<u64>,
-    ) -> PyResult<(Self, Generator)> {
+    #[pyo3(signature = (seed=None))]
+    fn new(seed: Option<u64>) -> PyResult<(Self, Generator)> {
         let generator = match seed {
-            Some(seed) => PseudoGenerator::with_seed(dimensions, iterations, seed)?,
-            None => PseudoGenerator::new(dimensions, iterations)?,
+            Some(seed) => PseudoGenerator::with_seed(seed)?,
+            None => PseudoGenerator::new()?,
         };
         Ok((
             PseudoGeneratorPy,

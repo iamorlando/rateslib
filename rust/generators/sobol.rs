@@ -7,13 +7,10 @@ use sobol::Sobol;
 
 /// Sobol quasi-random sequence generator.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SobolGenerator {
-    dimensions: usize,
-    iterations: usize,
-}
+pub struct SobolGenerator;
 
-impl SobolGenerator {
-    pub fn new(dimensions: usize, iterations: usize) -> Result<Self, PyErr> {
+impl Generator for SobolGenerator {
+    fn generate_raw(&self, iterations: usize, dimensions: usize) -> Result<Array2<f64>, PyErr> {
         if dimensions == 0 {
             return Err(PyValueError::new_err(
                 "`dimensions` must be at least 1 for a Sobol generator.",
@@ -24,33 +21,16 @@ impl SobolGenerator {
                 "`iterations` must be at least 1 for a Sobol generator.",
             ));
         }
-        Ok(Self {
-            dimensions,
-            iterations,
-        })
-    }
-}
-
-impl Generator for SobolGenerator {
-    fn dimensions(&self) -> usize {
-        self.dimensions
-    }
-
-    fn iterations(&self) -> usize {
-        self.iterations
-    }
-
-    fn generate_raw(&self) -> Result<Array2<f64>, PyErr> {
         let params = JoeKuoD6::extended();
-        let seq = Sobol::<f64>::new(self.dimensions, &params);
+        let seq = Sobol::<f64>::new(dimensions, &params);
         // Skip the initial all-zero row to avoid infinities after inverse CDF.
         let data: Vec<f64> = seq
             .skip(1)
-            .take(self.iterations)
+            .take(iterations)
             .flat_map(|row| row.into_iter())
             .collect();
 
-        Array2::from_shape_vec((self.iterations, self.dimensions), data)
+        Array2::from_shape_vec((iterations, dimensions), data)
             .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 }
@@ -61,14 +41,15 @@ mod tests {
 
     #[test]
     fn rejects_invalid_inputs() {
-        assert!(SobolGenerator::new(0, 1).is_err());
-        assert!(SobolGenerator::new(2, 0).is_err());
+        let generator = SobolGenerator;
+        assert!(generator.generate_raw(1, 0).is_err());
+        assert!(generator.generate_raw(0, 2).is_err());
     }
 
     #[test]
     fn generates_expected_shape_and_values() {
-        let generator = SobolGenerator::new(2, 4).unwrap();
-        let raw = generator.generate_raw().unwrap();
+        let generator = SobolGenerator;
+        let raw = generator.generate_raw(4, 2).unwrap();
         assert_eq!(raw.shape(), &[4, 2]);
 
         let params = JoeKuoD6::extended();
