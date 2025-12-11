@@ -1,6 +1,7 @@
 use crate::generators::pseudo::PseudoGenerator;
 use crate::generators::sobol::SobolGenerator;
 use crate::generators::{Generator as GeneratorTrait, GeneratorKind};
+use ndarray::Array2;
 use numpy::{PyArray2, PyArray3, PyReadonlyArray2};
 use pyo3::prelude::*;
 
@@ -43,14 +44,17 @@ impl Generator {
     }
 
     /// Generate correlated normal variables shaped `(iterations, base_dimensionality, factors)`.
+    #[pyo3(signature = (iterations, base_dimensionality, corr=None))]
     pub fn generate<'py>(
         &self,
         py: Python<'py>,
         iterations: usize,
         base_dimensionality: usize,
-        corr: PyReadonlyArray2<'py, f64>,
+        corr: Option<PyReadonlyArray2<'py, f64>>,
     ) -> PyResult<Bound<'py, PyArray3<f64>>> {
-        let corr_array = corr.as_array().to_owned();
+        let corr_array = corr
+            .map(|c| c.as_array().to_owned())
+            .unwrap_or_else(|| Array2::<f64>::eye(1));
         let array = self
             .inner
             .generate(iterations, base_dimensionality, &corr_array)?;
@@ -58,15 +62,17 @@ impl Generator {
     }
 
     /// Convenience: generate correlated normals and return shaped `(iterations, base_dimensionality, factors)`.
-    #[pyo3(name = "generate_corr")]
+    #[pyo3(name = "generate_corr", signature = (iterations, base_dimensionality, corr=None))]
     pub fn generate_corr<'py>(
         &self,
         py: Python<'py>,
         iterations: usize,
         base_dimensionality: usize,
-        corr: PyReadonlyArray2<'py, f64>,
+        corr: Option<PyReadonlyArray2<'py, f64>>,
     ) -> PyResult<Bound<'py, PyArray3<f64>>> {
-        let corr_array = corr.as_array().to_owned();
+        let corr_array = corr
+            .map(|c| c.as_array().to_owned())
+            .unwrap_or_else(|| Array2::<f64>::eye(1));
         let array = self
             .inner
             .generate(iterations, base_dimensionality, &corr_array)?;

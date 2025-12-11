@@ -1,0 +1,472 @@
+import pandas as pd
+from pandas import DataFrame
+from rateslib import add_tenor, dt, Curve, Solver, IRS, dcf, get_calendar
+from dataclasses import dataclass
+import numpy as np
+from math import erf, sqrt, log, exp, pi
+
+
+# ---------- small helpers ----------
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + erf(x / sqrt(2.0)))
+
+
+def _norm_pdf(x: float) -> float:
+    return (1.0 / sqrt(2.0 * pi)) * exp(-0.5 * x * x)
+
+
+def bachelier_call(F: float, K: float, sigma: float, tau: float) -> float:
+    """
+    Normal/Bachelier call on a forward.
+
+    F, K: forward and strike
+    sigma: normal vol (per sqrt-year)
+    tau: time to expiry (years)
+    """
+    if tau <= 0.0 or sigma <= 0.0:
+        return max(F - K, 0.0)
+    vol_sqrt_t = sigma * sqrt(tau)
+    d = (F - K) / vol_sqrt_t
+    return (F - K) * _norm_cdf(d) + vol_sqrt_t * _norm_pdf(d)
+
+
+def black_call(F: float, K: float, sigma: float, tau: float) -> float:
+    """
+    Lognormal (Black) call on a forward.
+    """
+    if tau <= 0.0 or sigma <= 0.0:
+        return max(F - K, 0.0)
+    if F <= 0.0 or K <= 0.0:
+        # if something pathological happens, fallback to intrinsic
+        return max(F - K, 0.0)
+
+    vol_sqrt_t = sigma * sqrt(tau)
+    d1 = (log(F / K) + 0.5 * vol_sqrt_t * vol_sqrt_t) / vol_sqrt_t
+    d2 = d1 - vol_sqrt_t
+    return F * _norm_cdf(d1) - K * _norm_cdf(d2)
+
+
+# ---------- model params + terms ----------
+
+
+@dataclass
+class BlackKarasinskiParams:
+    a: float  # mean reversion
+    sigma: float  # vol of log rate (or OU state)
+
+
+@dataclass
+class HullWhite1FParams:
+    a: float  # mean reversion
+    sigma: float  # short-rate volatility
+
+
+@dataclass
+class VasicekParams:
+    a: float  # mean reversion
+    sigma: float  # short-rate volatility
+
+
+@dataclass
+class CapletTerms:
+    """
+    Simple caplet spec: one accrual period [start, end].
+
+    - start: reset date
+    - end: payment date
+    - accrual: year fraction of [start, end] (if <=0 we compute from dates)
+    - strike: strike rate
+    - notional: notional
+    """
+
+    start: object
+    end: object
+    accrual: float
+    strike: float
+    notional: float = 1.0
+
+
+# ---------- base OU model ----------
+
+
+class OneFactorOUModel:
+    """
+    Base for 1-factor OU-driven short-rate models.
+
+    Subclasses must implement:
+      - build_phi_curve(...)
+      - short_rate_from_state(x_slice, phi_slice) -> r_slice
+      - price_caplet(valuation_date, base_curve, params, terms) -> float
+    """
+
+    @staticmethod
+    def dates_to_times(dates, valuation_date):
+        """Year-fractions from valuation_date with Act365f."""
+        return np.asarray([dcf(valuation_date, d, "Act365f") for d in dates], dtype=float)
+
+    # ---- curve helpers shared by all models ----
+
+    def _build_forward_on_curve(
+        self,
+        curve_dates,
+        base_curve: Curve,
+        valuation_date,
+    ):
+        """
+        Generic: build times and instantaneous forward f(0, t) from P(0, T).
+        Shared by models that work with f(0,t) directly.
+        """
+        curve_dates = np.array(curve_dates, dtype=object)
+
+        # τ_i from valuation_date to each curve node
+        times_curve = self.dates_to_times(curve_dates, valuation_date)
+
+        # P(0, T_i) from the base curve
+        P0 = np.array([base_curve[d].real for d in curve_dates])
+        logP = np.log(P0)
+
+        # f(0, t) via finite differences
+        f0 = np.empty_like(times_curve)
+        dt_ = np.diff(times_curve)
+
+        f0[:-1] = -(logP[1:] - logP[:-1]) / dt_
+        f0[-1] = f0[-2]  # flat extrapolation
+
+        return times_curve, f0
+
+    def build_phi_curve(
+        self,
+        curve_dates,
+        base_curve: Curve,
+        valuation_date,
+        params,
+    ):
+        """
+        To be implemented by subclasses (affine vs lognormal).
+        Must return (times_curve, phi_curve).
+        """
+        raise NotImplementedError
+
+    def short_rate_from_state(self, x_k: np.ndarray, phi_k: float) -> np.ndarray:
+        raise NotImplementedError
+
+    # ---- common caplet plumbing (dates, forwards, etc.) ----
+
+    def _caplet_forward_bits(
+        self,
+        valuation_date,
+        base_curve: Curve,
+        terms: CapletTerms,
+    ):
+        """
+        Compute common ingredients for a caplet:
+          T0, T1, alpha, P0T0, P0T1, F, K, N
+        No model parameters involved.
+        """
+        start = terms.start
+        end = terms.end
+        K = terms.strike
+        N = terms.notional
+
+        # year fractions
+        T0 = dcf(valuation_date, start, "Act365f")
+        T1 = dcf(valuation_date, end, "Act365f")
+
+        # accrual factor
+        alpha = terms.accrual
+        if alpha <= 0.0:
+            alpha = dcf(start, end, "Act365f")
+
+        # discount factors and forward
+        P0T0 = base_curve[start].real
+        P0T1 = base_curve[end].real
+        F = (P0T0 / P0T1 - 1.0) / alpha
+
+        return T0, T1, alpha, P0T0, P0T1, F, K, N
+
+    def _ou_variance(self, T: float, params) -> float:
+        """
+        Variance of OU state x_T given parameters with (a, sigma).
+        Used for all models since x is OU in all of them.
+        """
+        a = getattr(params, "a")
+        sigma = getattr(params, "sigma")
+        if a <= 0.0:
+            raise ValueError("Mean reversion 'a' must be > 0.")
+        return sigma**2 * (1.0 - np.exp(-2.0 * a * T)) / (2.0 * a)
+
+    def price_caplet(
+        self,
+        valuation_date,
+        base_curve: Curve,
+        params,
+        terms: CapletTerms,
+    ) -> float:
+        """
+        Closed-form caplet price for this model.
+        To be implemented by subclasses.
+        """
+        raise NotImplementedError
+
+    # ---- simulation (unchanged behavior) ----
+
+    def simulate(
+        self,
+        valuation_date,
+        curve_dates,  # np.ndarray dtype=object
+        grid_dates,  # np.ndarray dtype=object
+        base_curve: Curve,
+        params,
+        normals: np.ndarray,  # shape (n_paths, N_grid)
+    ) -> np.ndarray:
+        """
+        Shared OU engine:
+          - same use of obs/curve/grid dates as your HW1F code
+          - DF(0→t_k) on grid_dates for each path
+        """
+        a = getattr(params, "a")
+        sigma = getattr(params, "sigma")
+        if a <= 0.0:
+            raise ValueError("Mean reversion 'a' must be > 0.")
+
+        # time grid from valuation date
+        times_grid = self.dates_to_times(grid_dates, valuation_date)
+        N_grid = len(times_grid)
+
+        dt_grid = np.empty(N_grid, float)
+        dt_grid[0] = times_grid[0]  # from 0 → first grid date
+        dt_grid[1:] = np.diff(times_grid)  # from t_k → t_{k+1}
+
+        # φ on the curve, then interpolate to grid_dates
+        times_curve, phi_curve = self.build_phi_curve(
+            curve_dates=curve_dates,
+            base_curve=base_curve,
+            valuation_date=valuation_date,
+            params=params,
+        )
+
+        phi_grid = np.interp(times_grid, times_curve, phi_curve)
+        phi0 = phi_grid[0]
+
+        # ---- normals ----
+        Z = np.asarray(normals, float)
+        n_paths = Z.shape[0]
+        if Z.shape != (n_paths, N_grid):
+            raise ValueError(f"normals must have shape (n_paths, {N_grid}), got {Z.shape}")
+
+        # storage for x_t, r_t, DF(0→t) on grid_dates
+        x_paths = np.zeros((n_paths, N_grid), float)
+        r_paths = np.zeros((n_paths, N_grid), float)
+        df0_paths = np.ones((n_paths, N_grid), float)
+
+        # ---- first step: 0 → grid_dates[0] ----
+        dt0 = dt_grid[0]
+        exp_a0 = np.exp(-a * dt0)
+        var_x0 = sigma**2 * (1.0 - exp_a0**2) / (2.0 * a)
+        std_x0 = np.sqrt(var_x0)
+
+        x_paths[:, 0] = std_x0 * Z[:, 0]
+        r_paths[:, 0] = self.short_rate_from_state(x_paths[:, 0], phi_grid[0])
+
+        # DF(0 → t_0) – same φ0 anchor as before
+        df0_paths[:, 0] = np.exp(-phi0 * dt0)
+
+        # ---- remaining steps on grid_dates ----
+        for k in range(1, N_grid):
+            dt_k = dt_grid[k]
+            exp_ak = np.exp(-a * dt_k)
+
+            var_x = sigma**2 * (1.0 - exp_ak**2) / (2.0 * a)
+            std_x = np.sqrt(var_x)
+
+            x_prev = x_paths[:, k - 1]
+            z_k = Z[:, k]
+
+            x_k = x_prev * exp_ak + std_x * z_k
+            x_paths[:, k] = x_k
+
+            r_k = self.short_rate_from_state(x_k, phi_grid[k])
+            r_paths[:, k] = r_k
+
+            # left-point Euler on short rate for DF(0→t_k)
+            df0_paths[:, k] = df0_paths[:, k - 1] * np.exp(-r_paths[:, k - 1] * dt_k)
+
+        return df0_paths
+
+
+# ---------- affine short-rate branch: r_t = x_t + φ(t) ----------
+
+
+class AffineShortRateModel(OneFactorOUModel):
+    """
+    Branch for models with additive short rate: r_t = x_t + φ(t).
+    """
+
+    def convexity_adjust(self, times_curve: np.ndarray, params) -> np.ndarray:
+        raise NotImplementedError
+
+    def build_phi_curve(
+        self,
+        curve_dates,
+        base_curve: Curve,
+        valuation_date,
+        params,
+    ):
+        """
+        Build φ(t) on curve nodes via f(0,t) + model-specific convexity term.
+        """
+        times_curve, f0 = self._build_forward_on_curve(
+            curve_dates=curve_dates,
+            base_curve=base_curve,
+            valuation_date=valuation_date,
+        )
+
+        adj = self.convexity_adjust(times_curve, params)
+        phi_curve = f0 + adj
+        return times_curve, phi_curve
+
+    def short_rate_from_state(self, x_k: np.ndarray, phi_k: float) -> np.ndarray:
+        # additive short rate
+        return x_k + phi_k
+
+    def price_caplet(
+        self,
+        valuation_date,
+        base_curve: Curve,
+        params,
+        terms: CapletTerms,
+    ) -> float:
+        """
+        Affine models (Vasicek, HW1F) caplet via Bachelier, using OU variance.
+        """
+        # shared plumbing
+        T0, T1, alpha, P0T0, P0T1, F, K, N = self._caplet_forward_bits(
+            valuation_date, base_curve, terms
+        )
+
+        # OU variance at reset
+        var_x_T0 = self._ou_variance(T0, params)
+
+        # treat forward ~ short rate at reset:
+        # Var[r(T0)] ≈ Var[x(T0)] so sigma_N^2 * T0 = var_x_T0
+        sigma_N = np.sqrt(var_x_T0 / max(T0, 1e-12))
+
+        # Bachelier call on forward
+        call_F = bachelier_call(F, K, sigma_N, T0)
+
+        # discount and scale
+        price = P0T1 * alpha * N * call_F
+        return float(price)
+
+
+# ---------- exponential short-rate branch: r_t = exp(x_t + φ(t)) ----------
+
+
+class ExponentialShortRateModel(OneFactorOUModel):
+    """
+    Branch for models with lognormal short rate: r_t = exp(x_t + φ(t)).
+    """
+
+    def short_rate_from_state(self, x_k: np.ndarray, phi_k: float) -> np.ndarray:
+        return np.exp(x_k + phi_k)
+
+    # build_phi_curve left abstract (BK implements it)
+
+
+# ---------- Vasicek ----------
+
+
+class VasicekModel(AffineShortRateModel):
+    def convexity_adjust(self, times_curve: np.ndarray, params: VasicekParams) -> np.ndarray:
+        a = params.a
+        sigma = params.sigma
+        # same functional form as HW1F; Vasicek is time-homogeneous case
+        return 0.5 * (sigma / a) ** 2 * (1.0 - np.exp(-a * times_curve)) ** 2
+
+
+# ---------- Hull–White 1F ----------
+
+
+class HullWhite1FModel(AffineShortRateModel):
+    def convexity_adjust(self, times_curve: np.ndarray, params: HullWhite1FParams) -> np.ndarray:
+        a = params.a
+        sigma = params.sigma
+        # same as your previous φ-formula’s extra term
+        return 0.5 * (sigma / a) ** 2 * (1.0 - np.exp(-a * times_curve)) ** 2
+
+
+# ---------- Black–Karasinski ----------
+
+
+class BlackKarasinskiModel(ExponentialShortRateModel):
+    def build_phi_curve(
+        self,
+        curve_dates,
+        base_curve: Curve,
+        valuation_date,
+        params: BlackKarasinskiParams,
+    ):
+        """
+        BK: short rate is lognormal, r_t = exp(x_t + φ(t)).
+
+        We choose φ(t) so that E[r_t] ~= f(0,t), where f(0,t) is the
+        instantaneous forward from the initial curve.
+
+        For x_t ~ N(0, v(t)) we have:
+            E[r_t] = exp(φ(t) + 0.5 v(t))
+
+        So set:
+            φ(t) = log(f(0,t)) - 0.5 v(t)
+
+        with v(t) the OU variance of x_t.
+        """
+        a = params.a
+        sigma = params.sigma
+        if a <= 0.0:
+            raise ValueError("Mean reversion 'a' must be > 0.")
+
+        # instantaneous forwards
+        times_curve, f0 = self._build_forward_on_curve(
+            curve_dates=curve_dates,
+            base_curve=base_curve,
+            valuation_date=valuation_date,
+        )
+
+        # OU variance of x_t at each time
+        v = sigma**2 * (1.0 - np.exp(-2.0 * a * times_curve)) / (2.0 * a)
+
+        # clamp forwards to avoid log of non-positive
+        f_clamped = np.maximum(f0, 1e-10)
+
+        phi_curve = np.log(f_clamped) - 0.5 * v
+        return times_curve, phi_curve
+
+    def price_caplet(
+        self,
+        valuation_date,
+        base_curve: Curve,
+        params: BlackKarasinskiParams,
+        terms: CapletTerms,
+    ) -> float:
+        """
+        BK caplet using a Black/lognormal approximation, driven by OU variance of log rate.
+        """
+        # shared plumbing
+        T0, T1, alpha, P0T0, P0T1, F, K, N = self._caplet_forward_bits(
+            valuation_date, base_curve, terms
+        )
+
+        # variance of log short rate at T0 (x_T0)
+        var_x_T0 = self._ou_variance(T0, params)
+
+        # Var[ln r(T0)] ~ var_x_T0 ≈ sigma_LN^2 * T0  => sigma_LN = sqrt(var_x_T0 / T0)
+        sigma_LN = np.sqrt(var_x_T0 / max(T0, 1e-12))
+
+        # Black call on forward
+        call_F = black_call(F, K, sigma_LN, T0)
+
+        # discount to t=0 and scale
+        price = P0T1 * alpha * N * call_F
+        return float(price)
