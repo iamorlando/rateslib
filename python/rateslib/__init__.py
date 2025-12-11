@@ -59,6 +59,7 @@ from rateslib.curves import (
     index_value,
 )
 from rateslib.dual import ADOrder, Dual, Dual2, Variable, dual_exp, dual_log, dual_solve, gradient
+from rateslib.generators import Generator, PseudoGenerator, SobolGenerator
 from rateslib.fx import FXForwards, FXRates
 from rateslib.fx_volatility import FXDeltaVolSmile, FXDeltaVolSurface, FXSabrSmile, FXSabrSurface
 from rateslib.instruments import (
@@ -171,6 +172,10 @@ __all__ = [
     "dual_exp",
     "dual_solve",
     "gradient",
+    # generators.py
+    "Generator",
+    "SobolGenerator",
+    "PseudoGenerator",
     # splines.py
     "bsplev_single",
     "bspldnev_single",

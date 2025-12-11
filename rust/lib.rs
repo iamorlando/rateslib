@@ -25,6 +25,9 @@ pub mod splines;
 use splines::spline_py::{bspldnev_single, bsplev_single};
 use splines::{PPSplineDual, PPSplineDual2, PPSplineF64};
 
+pub mod generators;
+use generators::generators_py::{Generator, PseudoGeneratorPy, SobolGeneratorPy};
+
 pub mod curves;
 use curves::curve_py::Curve;
 use curves::interpolation::interpolation_py::index_left_f64;
@@ -60,6 +63,11 @@ fn rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dsolve2_py, m)?)?;
     m.add_function(wrap_pyfunction!(fdsolve1_py, m)?)?;
     m.add_function(wrap_pyfunction!(fdsolve2_py, m)?)?;
+
+    // Generators
+    m.add_class::<Generator>()?;
+    m.add_class::<SobolGeneratorPy>()?;
+    m.add_class::<PseudoGeneratorPy>()?;
 
     // Splines
     m.add_class::<PPSplineF64>()?;
