@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 /// Interpolation
 #[derive(Debug, Clone, PartialEq, FromPyObject, Deserialize, Serialize, IntoPyObject)]
-pub(crate) enum CurveInterpolator {
+pub enum CurveInterpolator {
     LogLinear(LogLinearInterpolator),
     Linear(LinearInterpolator),
     LinearZeroRate(LinearZeroRateInterpolator),
@@ -65,7 +65,7 @@ impl CurveInterpolation for CurveInterpolator {
 
 #[pyclass(module = "rateslib.rs")]
 #[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct Curve {
+pub struct Curve {
     inner: CurveDF<CurveInterpolator, Calendar>,
 }
 
@@ -73,7 +73,7 @@ pub(crate) struct Curve {
 impl Curve {
     #[new]
     #[pyo3(signature = (nodes, interpolator, ad, id, convention, modifier, calendar, index_base=None))]
-    fn new_py(
+    pub(crate) fn new_py(
         nodes: IndexMap<NaiveDateTime, Number>,
         interpolator: CurveInterpolator,
         ad: ADOrder,

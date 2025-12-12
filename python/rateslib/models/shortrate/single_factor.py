@@ -230,6 +230,7 @@ class OneFactorOUModel:
         base_curve: Curve,
         params,
         normals: np.ndarray,  # shape (n_paths, N_grid) where N_grid = len(grid_dates)
+        return_underlying_points: bool = False,
     ) -> np.ndarray:
         """
         Shared OU engine.
@@ -240,9 +241,10 @@ class OneFactorOUModel:
           - curve_dates: curve nodes / maturities
 
         Returns:
-          ndarray of shape (n_paths, n_obs, variable_len) with `(date, df)` tuples.
-          For each observation the first entry is `(obs_date, 1.0)` followed by curve
-          dates on or after the observation date.
+          ndarray of shape (n_paths, n_obs, variable_len) with Curve objects by default,
+          or `(date, df)` tuples if `return_underlying_points` is True. For each
+          observation the first entry is `(obs_date, 1.0)` followed by curve dates on or
+          after the observation date.
         """
         from rateslib import rs
 
@@ -298,6 +300,8 @@ class OneFactorOUModel:
             a,
             sigma,
             Z,
+            None,
+            return_underlying_points,
         )
         return np.array(df_paths, dtype=object)
 

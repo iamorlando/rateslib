@@ -1,27 +1,37 @@
-use crate::dual::MathFuncs;
-use crate::dual::Number;
+use crate::curves::curve_py::{Curve, CurveInterpolator};
+use crate::curves::LinearInterpolator;
+use crate::curves::Modifier;
+use crate::dual::{MathFuncs, Number, ADOrder};
+use crate::scheduling::{Cal, Calendar, Convention};
+use chrono::{Datelike, NaiveDateTime, Timelike};
+use indexmap::IndexMap;
 use ndarray::Array2;
 use num_traits::Pow;
 use numpy::PyReadonlyArray2;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{PyDateTime, PyList};
+use pyo3::IntoPyObject;
 
 /// Simulate discount factors for a one-factor OU short-rate model with AD support.
 ///
-/// Returns, for each path and observation, a vector of `(date, df)` pairs starting
-/// with the observation date/DF=1.0 followed by curve dates on or after the observation.
-#[pyfunction]
+/// Returns, for each path and observation, either:
+///   - the underlying `(date, df)` pairs when `return_underlying_points` is `true`
+///   - otherwise a `Curve` built from those points using the `template_curve` metadata.
+#[pyfunction(signature = (times_grid, phi_grid, grid_dates, obs_idx, curve_idx, a, sigma, normals, template_curve=None, return_underlying_points=false))]
 pub fn ou_simulate(
     py: Python<'_>,
     times_grid: Vec<f64>,
     phi_grid: Vec<Number>,
-    grid_dates: Vec<PyObject>,
+    grid_dates: Vec<NaiveDateTime>,
     obs_idx: Vec<usize>,
     curve_idx: Vec<usize>,
     a: Number,
     sigma: Number,
     normals: PyReadonlyArray2<'_, f64>,
-) -> PyResult<Vec<Vec<Vec<(PyObject, Number)>>>> {
+    template_curve: Option<Curve>,
+    return_underlying_points: bool,
+) -> PyResult<Vec<Vec<PyObject>>> {
     let times = times_grid;
     let n_grid = times.len();
     if n_grid == 0 {
@@ -92,17 +102,35 @@ pub fn ou_simulate(
         }
     }
 
+    // template metadata for building Curve objects
+    let (interp, ad, base_id, convention, modifier, calendar, index_base) =
+        if let Some(curve) = template_curve {
+            let (_nodes, interp, ad, id, convention, modifier, calendar, index_base) =
+                curve.__getnewargs__()?;
+            (interp, ad, id, convention, modifier, calendar, index_base)
+        } else {
+            (
+                CurveInterpolator::Linear(LinearInterpolator::new()),
+                ADOrder::Zero,
+                "sim_curve".to_string(),
+                Convention::Act365F,
+                Modifier::ModF,
+                Calendar::Cal(Cal::new(vec![], vec![5, 6])),
+                None,
+            )
+        };
+
     // Project onto observations and curve indices
-    let mut out: Vec<Vec<Vec<(PyObject, Number)>>> = Vec::with_capacity(n_paths);
+    let mut out: Vec<Vec<PyObject>> = Vec::with_capacity(n_paths);
     for path in 0..n_paths {
-        let mut obs_vec: Vec<Vec<(PyObject, Number)>> = Vec::with_capacity(obs_idx.len());
-        for &i_obs in obs_idx.iter() {
+        let mut obs_vec: Vec<PyObject> = Vec::with_capacity(obs_idx.len());
+        for (obs_pos, &i_obs) in obs_idx.iter().enumerate() {
             let df0_obs = df0_paths[path][i_obs].clone();
             let t_obs = times[i_obs];
 
-            let mut curve_vals: Vec<(PyObject, Number)> = Vec::new();
+            let mut curve_vals: Vec<(NaiveDateTime, Number)> = Vec::new();
             // obs date with DF=1.0
-            curve_vals.push((grid_dates[i_obs].clone_ref(py), Number::from(1.0)));
+            curve_vals.push((grid_dates[i_obs], Number::from(1.0)));
 
             for &j_curve in curve_idx.iter() {
                 if times[j_curve] < t_obs {
@@ -110,10 +138,46 @@ pub fn ou_simulate(
                 }
                 let df0_curve = df0_paths[path][j_curve].clone();
                 let df_obs_curve = df0_curve / df0_obs.clone();
-                curve_vals.push((grid_dates[j_curve].clone_ref(py), df_obs_curve));
+                curve_vals.push((grid_dates[j_curve], df_obs_curve));
             }
 
-            obs_vec.push(curve_vals);
+            if return_underlying_points {
+                let mut py_pairs: Vec<(PyObject, Number)> = Vec::with_capacity(curve_vals.len());
+                for (d, v) in curve_vals.iter() {
+                    let dt = PyDateTime::new(
+                        py,
+                        d.year(),
+                        d.month() as u8,
+                        d.day() as u8,
+                        d.hour() as u8,
+                        d.minute() as u8,
+                        d.second() as u8,
+                        d.and_utc().timestamp_subsec_micros(),
+                        None,
+                    )?;
+                    let dt_obj = dt.into_pyobject(py)?.unbind();
+                    py_pairs.push((dt_obj.into(), v.clone()));
+                }
+                let obs_list = PyList::new(py, py_pairs)?;
+                let obs_obj = obs_list.into_pyobject(py)?.unbind();
+                obs_vec.push(obs_obj.into());
+            } else {
+                let nodes = IndexMap::from_iter(curve_vals.into_iter());
+                let id = format!("{}_obs{}_path{}", base_id, obs_pos, path);
+                let curve = Curve::new_py(
+                    nodes,
+                    interp.clone(),
+                    ad,
+                    id,
+                    convention,
+                    modifier,
+                    calendar.clone(),
+                    index_base,
+                )?;
+                let py_curve = Py::new(py, curve)?;
+                let py_obj = py_curve.into_pyobject(py)?.unbind();
+                obs_vec.push(py_obj.into());
+            }
         }
         out.push(obs_vec);
     }

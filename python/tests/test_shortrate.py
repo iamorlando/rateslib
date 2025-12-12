@@ -8,6 +8,7 @@ from rateslib import (
     Dual,
     HullWhite1FModel,
     HullWhite1FParams,
+    rs,
     VasicekModel,
     VasicekParams,
 )
@@ -71,14 +72,43 @@ class TestVasicekSimulation:
         )
 
         assert df_paths.shape == (2, len(obs_dates))
-        first_obs = df_paths[0, 0]
-        # first entry is (obs_date, 1.0)
-        assert first_obs[0][0] == obs_dates[0]
-        assert float(first_obs[0][1]) == 1.0
-        assert len(first_obs) == 3
-        assert all(d >= obs_dates[0] for d, _ in first_obs)
-        # subsequent entries are curve nodes on/after the obs date with Dual outputs
-        assert all(isinstance(df_val[1], Dual) or isinstance(df_val[1], float) for df_val in first_obs)
+        first_curve = df_paths[0, 0]
+        assert isinstance(first_curve, rs.Curve)
+        assert float(first_curve.__getitem__(obs_dates[0])) == 1.0
+        assert len(first_curve.nodes) >= 2
+        assert all(k >= obs_dates[0] for k in first_curve.nodes.keys())
+        # values are dual or float
+        assert all(isinstance(v, Dual) or isinstance(v, float) for v in first_curve.nodes.values())
+
+    def test_vasicek_simulation_underlying_points(self, curve) -> None:
+        model = VasicekModel()
+        params = VasicekParams(a=Dual(0.1, ["a"], []), sigma=0.01)
+
+        curve_dates = np.array(curve.nodes.keys, dtype=object)
+        obs_dates = np.array(
+            [
+                valuation_date + timedelta(days=60),
+                valuation_date + timedelta(days=120),
+            ],
+            dtype=object,
+        )
+        normals = np.zeros((1, len(curve_dates)))
+
+        df_paths = model.simulate(
+            valuation_date=valuation_date,
+            obs_dates=obs_dates,
+            curve_dates=curve_dates,
+            base_curve=curve,
+            params=params,
+            normals=normals,
+            return_underlying_points=True,
+        )
+
+        assert isinstance(df_paths[0, 0], list)
+        obs0 = df_paths[0, 0]
+        assert obs0[0][0] == obs_dates[0]
+        assert float(obs0[0][1]) == 1.0
+        assert all(isinstance(v, Dual) or isinstance(v, float) for _, v in obs0)
 
 
 def test_hw_convexity_adjust() -> None:
