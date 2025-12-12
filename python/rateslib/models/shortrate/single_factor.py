@@ -79,6 +79,7 @@ class VasicekParams:
 @dataclass
 class CapletTerms:
     """
+    TODO PLACE HOLDER, TO BE REPLACED WITH PROPPER CAPLET INSTRUMENT
     Simple caplet spec: one accrual period [start, end].
 
     - start: reset date
@@ -219,43 +220,66 @@ class OneFactorOUModel:
 
     # ---- simulation (unchanged behavior) ----
 
+    # ---- simulation (new behavior: returns [path, obs, curve]) ----
+
     def simulate(
         self,
         valuation_date,
-        curve_dates,  # np.ndarray dtype=object
-        grid_dates,  # np.ndarray dtype=object
+        obs_dates,  # NEW: observation dates
+        curve_dates,  # curve nodes / maturities
         base_curve: Curve,
         params,
-        normals: np.ndarray,  # shape (n_paths, N_grid)
+        normals: np.ndarray,  # shape (n_paths, N_grid) where N_grid = len(grid_dates)
     ) -> np.ndarray:
         """
-        Shared OU engine:
-          - same use of obs/curve/grid dates as your HW1F code
-          - DF(0→t_k) on grid_dates for each path
+        Shared OU engine.
+
+        Inputs:
+          - valuation_date
+          - obs_dates: simulation timesteps (exercise / observation dates)
+          - curve_dates: curve nodes / maturities
+
+        Returns:
+          ndarray of shape (n_paths, n_obs, n_curve) with
+          DF(obs_date_i -> curve_date_j).
+
+          First node per obs/curve diag is DF=1 (obs -> obs).
         """
+        from rateslib import rs
+
         a = getattr(params, "a")
         sigma = getattr(params, "sigma")
         if a <= 0.0:
             raise ValueError("Mean reversion 'a' must be > 0.")
 
+        # ---- clean and sort dates ----
+        obs_dates = sorted(d for d in obs_dates if d > valuation_date)
+        curve_dates = sorted(set(curve_dates))
+
+        obs_dates = np.array(obs_dates, dtype=object)
+        curve_dates = np.array(curve_dates, dtype=object)
+
+        # internal calendar for OU + DF(0->t): union grid
+        grid_dates = sorted(set(obs_dates) | set(curve_dates))
+        grid_dates = np.array(grid_dates, dtype=object)
+        N_grid = len(grid_dates)
+        if N_grid == 0:
+            raise ValueError("No grid dates after cleaning obs_dates / curve_dates.")
+
+        # map date -> index on grid
+        date_to_idx = {d: i for i, d in enumerate(grid_dates)}
+
         # time grid from valuation date
         times_grid = self.dates_to_times(grid_dates, valuation_date)
-        N_grid = len(times_grid)
 
-        dt_grid = np.empty(N_grid, float)
-        dt_grid[0] = times_grid[0]  # from 0 → first grid date
-        dt_grid[1:] = np.diff(times_grid)  # from t_k → t_{k+1}
-
-        # φ on the curve, then interpolate to grid_dates
+        # φ on curve, then interpolate to grid_dates
         times_curve, phi_curve = self.build_phi_curve(
             curve_dates=curve_dates,
             base_curve=base_curve,
             valuation_date=valuation_date,
             params=params,
         )
-
         phi_grid = self._interp_dual(times_grid, times_curve, phi_curve)
-        phi0 = phi_grid[0]
 
         # ---- normals ----
         Z = np.asarray(normals, float)
@@ -263,44 +287,19 @@ class OneFactorOUModel:
         if Z.shape != (n_paths, N_grid):
             raise ValueError(f"normals must have shape (n_paths, {N_grid}), got {Z.shape}")
 
-        # storage for x_t, r_t, DF(0→t) on grid_dates
-        x_paths = np.zeros((n_paths, N_grid), dtype=object)
-        r_paths = np.zeros((n_paths, N_grid), dtype=object)
-        df0_paths = np.ones((n_paths, N_grid), dtype=object)
-
-        # ---- first step: 0 → grid_dates[0] ----
-        dt0 = dt_grid[0]
-        exp_a0 = dual_exp(-a * dt0)
-        var_x0 = sigma**2 * (1.0 - exp_a0**2) / (2.0 * a)
-        std_x0 = np.sqrt(var_x0)
-
-        x_paths[:, 0] = std_x0 * Z[:, 0]
-        r_paths[:, 0] = self.short_rate_from_state(x_paths[:, 0], phi_grid[0])
-
-        # DF(0 → t_0) – same φ0 anchor as before
-        df0_paths[:, 0] = dual_exp(-phi0 * dt0)
-
-        # ---- remaining steps on grid_dates ----
-        for k in range(1, N_grid):
-            dt_k = dt_grid[k]
-            exp_ak = dual_exp(-a * dt_k)
-
-            var_x = sigma**2 * (1.0 - exp_ak**2) / (2.0 * a)
-            std_x = np.sqrt(var_x)
-
-            x_prev = x_paths[:, k - 1]
-            z_k = Z[:, k]
-
-            x_k = x_prev * exp_ak + std_x * z_k
-            x_paths[:, k] = x_k
-
-            r_k = self.short_rate_from_state(x_k, phi_grid[k])
-            r_paths[:, k] = r_k
-
-            # left-point Euler on short rate for DF(0→t_k)
-            df0_paths[:, k] = df0_paths[:, k - 1] * dual_exp(-r_paths[:, k - 1] * dt_k)
-
-        return df0_paths
+        # ---- call Rust: DF(obs -> curve>=obs) already filtered ----
+        obs_idx = [date_to_idx[d] for d in obs_dates]
+        curve_idx = [date_to_idx[d] for d in curve_dates]
+        df_paths = rs.ou_simulate(
+            times_grid.tolist(),
+            phi_grid.tolist(),
+            obs_idx,
+            curve_idx,
+            a,
+            sigma,
+            Z,
+        )
+        return np.array(df_paths, dtype=object)
 
     @staticmethod
     def _interp_dual(
@@ -342,7 +341,7 @@ class AffineShortRateModel(OneFactorOUModel):
         self,
         curve_dates,
         base_curve: Curve,
-        valuation_date,
+        valuation_date,  # TODO Redundant, remove and use first element of base_curve.nodes.keys
         params,
     ):
         """

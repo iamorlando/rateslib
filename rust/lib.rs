@@ -28,6 +28,9 @@ use splines::{PPSplineDual, PPSplineDual2, PPSplineF64};
 pub mod generators;
 use generators::generators_py::{Generator, PseudoGeneratorPy, SobolGeneratorPy};
 
+pub mod models;
+use models::ou_simulate;
+
 pub mod curves;
 use curves::curve_py::Curve;
 use curves::interpolation::interpolation_py::index_left_f64;
@@ -68,6 +71,9 @@ fn rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Generator>()?;
     m.add_class::<SobolGeneratorPy>()?;
     m.add_class::<PseudoGeneratorPy>()?;
+
+    // Models
+    m.add_function(wrap_pyfunction!(ou_simulate, m)?)?;
 
     // Splines
     m.add_class::<PPSplineF64>()?;
