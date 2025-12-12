@@ -19,7 +19,7 @@ use pyo3::IntoPyObject;
 ///   - the underlying `(date, df)` pairs when `return_underlying_points` is `true`
 ///   - otherwise a `Curve` built from those points using the `template_curve` metadata.
 #[pyfunction(signature = (times_grid, phi_grid, grid_dates, obs_idx, curve_idx, a, sigma, normals, template_curve=None, return_underlying_points=false))]
-pub fn ou_simulate(
+pub(crate) fn ou_simulate(
     py: Python<'_>,
     times_grid: Vec<f64>,
     phi_grid: Vec<Number>,
@@ -122,6 +122,8 @@ pub fn ou_simulate(
 
     // Project onto observations and curve indices
     let mut out: Vec<Vec<PyObject>> = Vec::with_capacity(n_paths);
+    let curve_type = py.get_type::<Curve>();
+
     for path in 0..n_paths {
         let mut obs_vec: Vec<PyObject> = Vec::with_capacity(obs_idx.len());
         for (obs_pos, &i_obs) in obs_idx.iter().enumerate() {
@@ -162,9 +164,10 @@ pub fn ou_simulate(
                 let obs_obj = obs_list.into_pyobject(py)?.unbind();
                 obs_vec.push(obs_obj.into());
             } else {
-                let nodes = IndexMap::from_iter(curve_vals.into_iter());
+                let nodes: IndexMap<NaiveDateTime, Number> =
+                    IndexMap::from_iter(curve_vals.into_iter());
                 let id = format!("{}_obs{}_path{}", base_id, obs_pos, path);
-                let curve = Curve::new_py(
+                let curve_obj = curve_type.call1((
                     nodes,
                     interp.clone(),
                     ad,
@@ -173,9 +176,8 @@ pub fn ou_simulate(
                     modifier,
                     calendar.clone(),
                     index_base,
-                )?;
-                let py_curve = Py::new(py, curve)?;
-                let py_obj = py_curve.into_pyobject(py)?.unbind();
+                ))?;
+                let py_obj = curve_obj.unbind();
                 obs_vec.push(py_obj.into());
             }
         }
