@@ -240,10 +240,9 @@ class OneFactorOUModel:
           - curve_dates: curve nodes / maturities
 
         Returns:
-          ndarray of shape (n_paths, n_obs, n_curve) with
-          DF(obs_date_i -> curve_date_j).
-
-          First node per obs/curve diag is DF=1 (obs -> obs).
+          ndarray of shape (n_paths, n_obs, variable_len) with `(date, df)` tuples.
+          For each observation the first entry is `(obs_date, 1.0)` followed by curve
+          dates on or after the observation date.
         """
         from rateslib import rs
 
@@ -293,6 +292,7 @@ class OneFactorOUModel:
         df_paths = rs.ou_simulate(
             times_grid.tolist(),
             phi_grid.tolist(),
+            grid_dates.tolist(),
             obs_idx,
             curve_idx,
             a,

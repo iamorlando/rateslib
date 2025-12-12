@@ -20,8 +20,10 @@ valuation_date = dt(2022, 3, 1)
 def curve():
     return Curve(
         nodes={
-            dt(2022, 3, 1): 1.00,
-            dt(2022, 3, 31): 0.99,
+            valuation_date: 1.00,
+            valuation_date + timedelta(days=30): 0.995,
+            valuation_date + timedelta(days=60): 0.99,
+            valuation_date + timedelta(days=120): 0.98,
         },
         interpolation="linear",
         id="v",
@@ -42,33 +44,41 @@ def test_black_accepts_dual() -> None:
     assert isinstance(out, Dual)
 
 
-class vasicekSimulationTests:
+class TestVasicekSimulation:
     def test_vasicek_simulation_shape_and_dual(self, curve) -> None:
         model = VasicekModel()
         params = VasicekParams(a=Dual(0.1, ["a"], []), sigma=0.01)
 
-        curve_dates = np.array(list(curve.nodes.keys), dtype=object)
-        grid_dates = np.array(
+        curve_dates = np.array(curve.nodes.keys, dtype=object)
+        obs_dates = np.array(
             [
-                valuation_date + timedelta(days=90),
-                valuation_date + timedelta(days=180),
-                valuation_date + timedelta(days=365),
+                valuation_date + timedelta(days=60),
+                valuation_date + timedelta(days=120),
             ],
             dtype=object,
         )
-        normals = np.zeros((2, len(grid_dates)))
+
+        # union of obs + curve has 4 dates; normals must match that grid length
+        normals = np.zeros((2, len(curve_dates)))
 
         df_paths = model.simulate(
             valuation_date=valuation_date,
+            obs_dates=obs_dates,
             curve_dates=curve_dates,
-            grid_dates=grid_dates,
             base_curve=curve,
             params=params,
             normals=normals,
         )
 
-        assert df_paths.shape == (2, len(grid_dates))
-        assert isinstance(df_paths[0, 0], Dual)
+        assert df_paths.shape == (2, len(obs_dates))
+        first_obs = df_paths[0, 0]
+        # first entry is (obs_date, 1.0)
+        assert first_obs[0][0] == obs_dates[0]
+        assert float(first_obs[0][1]) == 1.0
+        assert len(first_obs) == 3
+        assert all(d >= obs_dates[0] for d, _ in first_obs)
+        # subsequent entries are curve nodes on/after the obs date with Dual outputs
+        assert all(isinstance(df_val[1], Dual) or isinstance(df_val[1], float) for df_val in first_obs)
 
 
 def test_hw_convexity_adjust() -> None:

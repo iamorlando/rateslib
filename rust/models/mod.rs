@@ -8,18 +8,20 @@ use pyo3::prelude::*;
 
 /// Simulate discount factors for a one-factor OU short-rate model with AD support.
 ///
-/// Returns discount factors for each path and observation, starting with DF=1.0 at the obs date,
-/// followed by curve dates on or after that observation. No padding/zeros are inserted.
+/// Returns, for each path and observation, a vector of `(date, df)` pairs starting
+/// with the observation date/DF=1.0 followed by curve dates on or after the observation.
 #[pyfunction]
 pub fn ou_simulate(
+    py: Python<'_>,
     times_grid: Vec<f64>,
     phi_grid: Vec<Number>,
+    grid_dates: Vec<PyObject>,
     obs_idx: Vec<usize>,
     curve_idx: Vec<usize>,
     a: Number,
     sigma: Number,
     normals: PyReadonlyArray2<'_, f64>,
-) -> PyResult<Vec<Vec<Vec<Number>>>> {
+) -> PyResult<Vec<Vec<Vec<(PyObject, Number)>>>> {
     let times = times_grid;
     let n_grid = times.len();
     if n_grid == 0 {
@@ -91,15 +93,16 @@ pub fn ou_simulate(
     }
 
     // Project onto observations and curve indices
-    let mut out: Vec<Vec<Vec<Number>>> = vec![Vec::new(); n_paths];
+    let mut out: Vec<Vec<Vec<(PyObject, Number)>>> = Vec::with_capacity(n_paths);
     for path in 0..n_paths {
-        let mut obs_vec: Vec<Vec<Number>> = Vec::with_capacity(obs_idx.len());
+        let mut obs_vec: Vec<Vec<(PyObject, Number)>> = Vec::with_capacity(obs_idx.len());
         for &i_obs in obs_idx.iter() {
             let df0_obs = df0_paths[path][i_obs].clone();
             let t_obs = times[i_obs];
 
-            let mut curve_vals: Vec<Number> = Vec::new();
-            curve_vals.push(Number::from(1.0)); // obs date DF
+            let mut curve_vals: Vec<(PyObject, Number)> = Vec::new();
+            // obs date with DF=1.0
+            curve_vals.push((grid_dates[i_obs].clone_ref(py), Number::from(1.0)));
 
             for &j_curve in curve_idx.iter() {
                 if times[j_curve] < t_obs {
@@ -107,12 +110,12 @@ pub fn ou_simulate(
                 }
                 let df0_curve = df0_paths[path][j_curve].clone();
                 let df_obs_curve = df0_curve / df0_obs.clone();
-                curve_vals.push(df_obs_curve);
+                curve_vals.push((grid_dates[j_curve].clone_ref(py), df_obs_curve));
             }
 
             obs_vec.push(curve_vals);
         }
-        out[path] = obs_vec;
+        out.push(obs_vec);
     }
 
     Ok(out)
